@@ -16,6 +16,8 @@ use futures::Stream;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::{self, BoxStream};
+#[cfg(windows)]
+use std::net::ToSocketAddrs;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -667,8 +669,7 @@ impl Response {
 }
 
 async fn connect_transport(parsed: &ParsedUrl, client: &Client) -> Result<Transport> {
-    let addr = (parsed.host.clone(), parsed.port);
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = connect_tcp_stream(&parsed.host, parsed.port).await?;
     match parsed.scheme {
         Scheme::Http => Ok(Transport::Tcp(tcp)),
         Scheme::Https => {
@@ -684,6 +685,42 @@ async fn connect_transport(parsed: &ParsedUrl, client: &Client) -> Result<Transp
             Ok(Transport::Tls(Box::new(tls_stream)))
         }
     }
+}
+
+#[cfg(windows)]
+async fn connect_tcp_stream(host: &str, port: u16) -> Result<TcpStream> {
+    const WINDOWS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| Error::api(format!("DNS resolve failed for {host}:{port}: {err}")))?;
+
+    let mut last_error = None;
+    for addr in addrs {
+        match std::net::TcpStream::connect_timeout(&addr, WINDOWS_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return TcpStream::from_std(stream)
+                    .map_err(|err| Error::api(format!("TCP stream setup failed: {err}")));
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+
+    Err(Error::api(format!(
+        "TCP connect failed for {host}:{port}: {}",
+        last_error.map_or_else(
+            || "no addresses resolved".to_string(),
+            |err| err.to_string()
+        )
+    )))
+}
+
+#[cfg(not(windows))]
+async fn connect_tcp_stream(host: &str, port: u16) -> Result<TcpStream> {
+    TcpStream::connect((host.to_string(), port))
+        .await
+        .map_err(Error::from)
 }
 
 /// Strip CR/LF from header values to prevent HTTP header injection.

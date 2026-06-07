@@ -183,6 +183,8 @@ struct AcpSessionState {
     /// out during prompt execution without holding the session lock.
     agent_session: Option<AgentSession>,
     cwd: PathBuf,
+    model_entry: ModelEntry,
+    api_key: Option<String>,
 }
 
 // ============================================================================
@@ -196,6 +198,10 @@ pub struct AcpOptions {
     pub available_models: Vec<ModelEntry>,
     pub auth: AuthStorage,
     pub runtime_handle: RuntimeHandle,
+    pub cli_provider: Option<String>,
+    pub cli_model: Option<String>,
+    pub cli_api_key: Option<String>,
+    pub cli_thinking: Option<String>,
 }
 
 #[derive(Clone)]
@@ -578,7 +584,7 @@ async fn run(
                 let response_id = id.clone();
 
                 options.runtime_handle.spawn(async move {
-                    let stop_reason = run_prompt(
+                    let prompt_result = run_prompt(
                         session_state,
                         message_text,
                         abort_signal,
@@ -592,10 +598,21 @@ async fn run(
                         guard.remove(&prompt_session_id);
                     }
 
-                    let _ = out_tx_prompt.send(json_rpc_ok(
-                        response_id,
-                        json!({ "stopReason": stop_reason }),
-                    ));
+                    match prompt_result {
+                        Ok(stop_reason) => {
+                            let _ = out_tx_prompt.send(json_rpc_ok(
+                                response_id,
+                                json!({ "stopReason": stop_reason }),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = out_tx_prompt.send(json_rpc_error(
+                                response_id,
+                                INTERNAL_ERROR,
+                                err,
+                            ));
+                        }
+                    }
                 });
             }
 
@@ -1055,7 +1072,71 @@ fn handle_initialize() -> Value {
     })
 }
 
-fn select_acp_model_entry(config: &Config, available_models: &[ModelEntry]) -> Option<ModelEntry> {
+fn select_acp_model_entry(
+    config: &Config,
+    available_models: &[ModelEntry],
+    cli_provider: Option<&str>,
+    cli_model: Option<&str>,
+) -> Option<ModelEntry> {
+    if let (Some(provider), Some(model)) = (cli_provider, cli_model) {
+        return available_models
+            .iter()
+            .find(|entry| {
+                provider_ids_match(&entry.model.provider, provider)
+                    && entry.model.id.eq_ignore_ascii_case(model)
+            })
+            .cloned()
+            .or_else(|| crate::models::ad_hoc_model_entry(provider, model));
+    }
+
+    if let Some(provider) = cli_provider {
+        let candidates: Vec<ModelEntry> = available_models
+            .iter()
+            .filter(|entry| provider_ids_match(&entry.model.provider, provider))
+            .cloned()
+            .collect();
+        if !candidates.is_empty() {
+            if let Some(default_model) = config.default_model.as_deref() {
+                if let Some(found) = candidates
+                    .iter()
+                    .find(|entry| entry.model.id.eq_ignore_ascii_case(default_model))
+                {
+                    return Some(found.clone());
+                }
+            }
+            return candidates.into_iter().next();
+        }
+    }
+
+    if let Some(model) = cli_model {
+        if let Some((provider, model_id)) = model.split_once('/') {
+            return available_models
+                .iter()
+                .find(|entry| {
+                    provider_ids_match(&entry.model.provider, provider)
+                        && entry.model.id.eq_ignore_ascii_case(model_id)
+                })
+                .cloned()
+                .or_else(|| crate::models::ad_hoc_model_entry(provider, model_id));
+        }
+
+        if let Some(default_provider) = config.default_provider.as_deref() {
+            if let Some(found) = available_models.iter().find(|entry| {
+                provider_ids_match(&entry.model.provider, default_provider)
+                    && entry.model.id.eq_ignore_ascii_case(model)
+            }) {
+                return Some(found.clone());
+            }
+        }
+
+        if let Some(found) = available_models
+            .iter()
+            .find(|entry| entry.model.id.eq_ignore_ascii_case(model))
+        {
+            return Some(found.clone());
+        }
+    }
+
     if let (Some(default_provider), Some(default_model)) = (
         config.default_provider.as_deref(),
         config.default_model.as_deref(),
@@ -1092,13 +1173,39 @@ fn select_acp_model_entry(config: &Config, available_models: &[ModelEntry]) -> O
 fn resolve_acp_thinking_level(
     config: &Config,
     model_entry: &ModelEntry,
+    cli_thinking: Option<&str>,
 ) -> crate::model::ThinkingLevel {
-    let requested = config
-        .default_thinking_level
-        .as_deref()
+    let requested = cli_thinking
         .and_then(|value| value.parse().ok())
+        .or_else(|| {
+            config
+                .default_thinking_level
+                .as_deref()
+                .and_then(|value| value.parse().ok())
+        })
         .unwrap_or(crate::model::ThinkingLevel::XHigh);
     model_entry.clamp_thinking_level(requested)
+}
+
+fn normalize_cli_api_key(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
+fn resolve_acp_api_key(options: &AcpOptions, model_entry: &ModelEntry) -> Option<String> {
+    normalize_cli_api_key(options.cli_api_key.as_deref())
+        .or_else(|| {
+            options
+                .auth
+                .resolve_api_key(&model_entry.model.provider, None)
+        })
+        .or_else(|| model_entry.api_key.clone())
+        .and_then(|key| {
+            let trimmed = key.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
 }
 
 /// Build a system prompt for ACP mode without requiring a `Cli` struct.
@@ -1160,8 +1267,9 @@ fn handle_session_new(
         PathBuf::from,
     );
 
-    // Create a new in-memory session.
-    let mut session = Session::in_memory();
+    // ACP sessions back GUI history, so they must use Pi's normal persistent
+    // session path and autosave pipeline.
+    let mut session = Session::create();
     session.header.cwd = cwd.display().to_string();
     let session_id = session.header.id.clone();
 
@@ -1171,8 +1279,13 @@ fn handle_session_new(
 
     // ACP should respect the same configured default provider/model preference
     // as the normal startup path instead of picking an arbitrary ready model.
-    let model_entry = select_acp_model_entry(&options.config, &options.available_models)
-        .ok_or_else(|| Error::provider("acp", "No models available"))?;
+    let model_entry = select_acp_model_entry(
+        &options.config,
+        &options.available_models,
+        options.cli_provider.as_deref(),
+        options.cli_model.as_deref(),
+    )
+    .ok_or_else(|| Error::provider("acp", "No models available"))?;
 
     let provider = providers::create_provider(&model_entry, None)
         .map_err(|e| Error::provider("acp", e.to_string()))?;
@@ -1181,18 +1294,15 @@ fn handle_session_new(
     let system_prompt = build_acp_system_prompt(&cwd, &enabled_tools);
 
     // Resolve API key from auth storage and model entry.
-    let api_key = options
-        .auth
-        .resolve_api_key(&model_entry.model.provider, None)
-        .or_else(|| model_entry.api_key.clone())
-        .and_then(|k| {
-            let trimmed = k.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        });
+    let api_key = resolve_acp_api_key(options, &model_entry);
 
     let stream_options = StreamOptions {
-        api_key,
-        thinking_level: Some(resolve_acp_thinking_level(&options.config, &model_entry)),
+        api_key: api_key.clone(),
+        thinking_level: Some(resolve_acp_thinking_level(
+            &options.config,
+            &model_entry,
+            options.cli_thinking.as_deref(),
+        )),
         headers: model_entry.headers.clone(),
         ..StreamOptions::default()
     };
@@ -1220,7 +1330,7 @@ fn handle_session_new(
         },
     };
 
-    let agent_session = AgentSession::new(agent, session_arc, false, compaction_settings)
+    let agent_session = AgentSession::new(agent, session_arc, true, compaction_settings)
         .with_runtime_handle(options.runtime_handle.clone());
 
     Ok((
@@ -1228,6 +1338,8 @@ fn handle_session_new(
         AcpSessionState {
             agent_session: Some(agent_session),
             cwd,
+            model_entry,
+            api_key,
         },
     ))
 }
@@ -1243,53 +1355,52 @@ async fn run_prompt(
     out_tx: std::sync::mpsc::SyncSender<String>,
     session_id: String,
     cx: AgentCx,
-) -> &'static str {
+) -> std::result::Result<&'static str, String> {
     let event_handler = build_acp_event_handler(out_tx.clone(), session_id.clone());
 
     // Take the agent_session out of the lock, run the prompt, then put it back.
     // Holding the session mutex across the whole turn would block session/cancel
     // and session/list. The concurrent-prompt guard upstream guarantees only one
     // task is in here per session at a time, so the Option swap is safe.
-    let mut agent_session = {
+    let (mut agent_session, model_entry, api_key) = {
         let Ok(mut guard) = session_state.lock(&cx).await else {
-            return ACP_STOP_REASON_ERROR;
+            return Err("ACP session lock failed".to_string());
         };
         let Some(agent) = guard.agent_session.take() else {
-            return ACP_STOP_REASON_ERROR;
+            return Err("ACP agent session is already running".to_string());
         };
-        agent
+        (agent, guard.model_entry.clone(), guard.api_key.clone())
     };
 
-    let result = agent_session
-        .run_text_with_abort(message, Some(abort_signal), event_handler)
-        .await;
+    let result = match agent_session.refresh_provider_client_from_entry(&model_entry, api_key) {
+        Ok(()) => {
+            agent_session
+                .run_text_with_abort(message, Some(abort_signal), event_handler)
+                .await
+        }
+        Err(err) => Err(err),
+    };
 
     if let Ok(mut guard) = session_state.lock(&cx).await {
         guard.agent_session = Some(agent_session);
     }
 
-    match result {
-        Ok(msg) => map_stop_reason(msg.stop_reason),
-        Err(_) => ACP_STOP_REASON_ERROR,
-    }
+    result
+        .map(|msg| map_stop_reason(msg.stop_reason))
+        .map_err(|err| err.to_string())
 }
 
 // ACP stopReason values per the protocol spec.
 const ACP_STOP_REASON_END_TURN: &str = "end_turn";
 const ACP_STOP_REASON_MAX_TOKENS: &str = "max_tokens";
 const ACP_STOP_REASON_CANCELLED: &str = "cancelled";
-// Spec lists: end_turn | max_tokens | max_turn_requests | refusal | cancelled.
-// We collapse provider/local errors into end_turn so the response stays well-formed;
-// the error text has already been streamed via session/update.
-const ACP_STOP_REASON_ERROR: &str = "end_turn";
-
 const fn map_stop_reason(reason: crate::model::StopReason) -> &'static str {
     use crate::model::StopReason;
     match reason {
         StopReason::Stop | StopReason::ToolUse => ACP_STOP_REASON_END_TURN,
         StopReason::Length => ACP_STOP_REASON_MAX_TOKENS,
         StopReason::Aborted => ACP_STOP_REASON_CANCELLED,
-        StopReason::Error => ACP_STOP_REASON_ERROR,
+        StopReason::Error => ACP_STOP_REASON_END_TURN,
     }
 }
 
@@ -1354,41 +1465,44 @@ fn build_acp_event_handler(
     out_tx: std::sync::mpsc::SyncSender<String>,
     session_id: String,
 ) -> impl Fn(AgentEvent) + Send + Sync + 'static {
+    let state = Arc::new(StdMutex::new(AcpEventBridgeState::default()));
     move |event: AgentEvent| {
-        let update = match &event {
+        let updates = match &event {
             AgentEvent::MessageUpdate {
                 assistant_message_event,
                 ..
             } => match assistant_message_event {
-                AssistantMessageEvent::TextDelta { delta, .. } => Some(json!({
+                AssistantMessageEvent::TextDelta { delta, .. } => vec![json!({
                     "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": delta },
-                })),
-                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(json!({
+                })],
+                AssistantMessageEvent::ThinkingDelta { delta, .. } => vec![json!({
                     "sessionUpdate": "agent_thought_chunk",
                     "content": { "type": "text", "text": delta },
-                })),
+                })],
                 // Everything else (TextEnd, ToolCallEnd, etc.) is intentionally
                 // skipped: TextEnd carries text already delivered via TextDelta and
                 // would double the message; the tool_call announcement is sent
                 // from ToolExecutionStart so status transitions line up
                 // (pending -> in_progress -> completed); ToolCallEnd is
                 // model-stream metadata that would duplicate the announcement.
-                _ => None,
+                _ => Vec::new(),
             },
+
+            AgentEvent::MessageEnd { message } => fallback_updates_for_message_end(message, &state),
 
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
                 args,
-            } => Some(json!({
+            } => vec![json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": tool_call_id,
                 "title": tool_name,
                 "kind": classify_tool_kind(tool_name),
                 "status": "pending",
                 "rawInput": args,
-            })),
+            })],
 
             AgentEvent::ToolExecutionUpdate {
                 tool_call_id,
@@ -1416,7 +1530,7 @@ fn build_acp_event_handler(
                         "content": { "type": "text", "text": content_text },
                     }]);
                 }
-                Some(update)
+                vec![update]
             }
 
             AgentEvent::ToolExecutionEnd {
@@ -1435,7 +1549,7 @@ fn build_acp_event_handler(
                     .collect::<Vec<_>>()
                     .join("\n");
 
-                Some(json!({
+                vec![json!({
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": tool_call_id,
                     "status": if *is_error { "failed" } else { "completed" },
@@ -1443,16 +1557,18 @@ fn build_acp_event_handler(
                         "type": "content",
                         "content": { "type": "text", "text": content_text },
                     }],
-                }))
+                })]
             }
 
             // Turn-/agent-level events have no direct ACP equivalent. They were
             // useful for pi's own debug stream but ACP clients render the chunks
             // and tool_call updates above without needing them.
-            _ => None,
+            _ => Vec::new(),
         };
 
-        if let Some(update) = update {
+        mark_bridge_updates(&updates, &state);
+
+        for update in updates {
             let _ = out_tx.send(json_rpc_notification(
                 "session/update",
                 json!({
@@ -1462,6 +1578,81 @@ fn build_acp_event_handler(
             ));
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct AcpEventBridgeState {
+    emitted_text_this_message: bool,
+    emitted_thinking_this_message: bool,
+}
+
+fn mark_bridge_updates(updates: &[Value], state: &Arc<StdMutex<AcpEventBridgeState>>) {
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = state.lock() {
+        for update in updates {
+            match update.get("sessionUpdate").and_then(Value::as_str) {
+                Some("agent_message_chunk") => guard.emitted_text_this_message = true,
+                Some("agent_thought_chunk") => guard.emitted_thinking_this_message = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn fallback_updates_for_message_end(
+    message: &crate::model::Message,
+    state: &Arc<StdMutex<AcpEventBridgeState>>,
+) -> Vec<Value> {
+    let (text_already_emitted, thinking_already_emitted) = state
+        .lock()
+        .map(|mut guard| {
+            let value = (
+                guard.emitted_text_this_message,
+                guard.emitted_thinking_this_message,
+            );
+            guard.emitted_text_this_message = false;
+            guard.emitted_thinking_this_message = false;
+            value
+        })
+        .unwrap_or((false, false));
+
+    let crate::model::Message::Assistant(assistant) = message else {
+        return Vec::new();
+    };
+
+    let mut updates = Vec::new();
+    for block in &assistant.content {
+        match block {
+            ContentBlock::Text(text) if !text.text.is_empty() && !text_already_emitted => {
+                updates.push(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text.text },
+                }));
+            }
+            ContentBlock::Thinking(thinking)
+                if !thinking.thinking.is_empty() && !thinking_already_emitted =>
+            {
+                updates.push(json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": thinking.thinking },
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    if updates.is_empty() {
+        if let Some(error) = assistant.error_message.as_deref().filter(|s| !s.is_empty()) {
+            updates.push(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Error: {error}") },
+            }));
+        }
+    }
+
+    updates
 }
 
 /// Map a pi tool name to one of ACP's `kind` values. The enum is small and
@@ -1539,6 +1730,38 @@ mod tests {
 
     fn pending_permissions_empty(pending: &PendingPermissionMap) -> bool {
         pending.lock().is_ok_and(|guard| guard.is_empty())
+    }
+
+    #[test]
+    fn session_new_creates_save_enabled_agent_session() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let auth = AuthStorage::load(temp.path().join("auth.json")).expect("load auth");
+        let options = AcpOptions {
+            config: Config::default(),
+            available_models: vec![test_model_entry("openai", "gpt-5.2")],
+            auth,
+            runtime_handle: runtime.handle(),
+            cli_provider: None,
+            cli_model: None,
+            cli_api_key: None,
+            cli_thinking: None,
+        };
+
+        let (_session_id, state) = handle_session_new(
+            &json!({ "cwd": temp.path().display().to_string() }),
+            &options,
+            None,
+        )
+        .expect("session/new should create state");
+
+        let agent_session = state.agent_session.as_ref().expect("agent session");
+        assert!(
+            agent_session.save_enabled(),
+            "ACP sessions back GUI history and must persist to disk"
+        );
     }
 
     #[test]
@@ -1640,10 +1863,30 @@ mod tests {
             test_model_entry("anthropic", "claude-opus-4-5"),
         ];
 
-        let selected = select_acp_model_entry(&config, &available).expect("selected model");
+        let selected =
+            select_acp_model_entry(&config, &available, None, None).expect("selected model");
 
         assert_eq!(selected.model.provider, "anthropic");
         assert_eq!(selected.model.id, "claude-opus-4-5");
+    }
+
+    #[test]
+    fn select_acp_model_entry_prefers_cli_provider_and_model() {
+        let config = Config {
+            default_provider: Some("google-antigravity".to_string()),
+            default_model: Some("gemini-3-pro".to_string()),
+            ..Config::default()
+        };
+        let available = vec![
+            test_model_entry("google-antigravity", "gemini-3-pro"),
+            test_model_entry("zhipu", "glm-5.1"),
+        ];
+
+        let selected = select_acp_model_entry(&config, &available, Some("zhipu"), Some("glm-5.1"))
+            .expect("selected model");
+
+        assert_eq!(selected.model.provider, "zhipu");
+        assert_eq!(selected.model.id, "glm-5.1");
     }
 
     #[test]
@@ -1657,7 +1900,8 @@ mod tests {
             test_model_entry("anthropic", "claude-sonnet-4"),
         ];
 
-        let selected = select_acp_model_entry(&config, &available).expect("selected model");
+        let selected =
+            select_acp_model_entry(&config, &available, None, None).expect("selected model");
 
         assert_eq!(selected.model.provider, "anthropic");
         assert_eq!(selected.model.id, "claude-sonnet-4");
@@ -1674,7 +1918,8 @@ mod tests {
             test_model_entry("openai", "gpt-5.2"),
         ];
 
-        let selected = select_acp_model_entry(&config, &available).expect("selected model");
+        let selected =
+            select_acp_model_entry(&config, &available, None, None).expect("selected model");
 
         assert_eq!(selected.model.provider, "openai");
         assert_eq!(selected.model.id, "gpt-5.2");
@@ -1692,7 +1937,8 @@ mod tests {
             test_model_entry("google-gemini-cli", "gemini-2.5-pro"),
         ];
 
-        let selected = select_acp_model_entry(&config, &available).expect("selected model");
+        let selected =
+            select_acp_model_entry(&config, &available, None, None).expect("selected model");
 
         assert_eq!(selected.model.provider, "google-gemini-cli");
         assert_eq!(selected.model.id, "gemini-2.5-pro");
@@ -1705,8 +1951,8 @@ mod tests {
             test_model_entry("anthropic", "claude-sonnet-4"),
         ];
 
-        let selected =
-            select_acp_model_entry(&Config::default(), &available).expect("selected model");
+        let selected = select_acp_model_entry(&Config::default(), &available, None, None)
+            .expect("selected model");
 
         assert_eq!(selected.model.provider, "openai");
         assert_eq!(selected.model.id, "gpt-5.2");
@@ -1717,7 +1963,7 @@ mod tests {
         let config = Config::default();
         let model_entry = test_model_entry("openai", "gpt-5.2");
 
-        let thinking = resolve_acp_thinking_level(&config, &model_entry);
+        let thinking = resolve_acp_thinking_level(&config, &model_entry, None);
 
         assert_eq!(thinking, crate::model::ThinkingLevel::XHigh);
     }
@@ -1728,7 +1974,7 @@ mod tests {
         let mut model_entry = test_model_entry("ollama", "llama3.2");
         model_entry.model.reasoning = false;
 
-        let thinking = resolve_acp_thinking_level(&config, &model_entry);
+        let thinking = resolve_acp_thinking_level(&config, &model_entry, None);
 
         assert_eq!(thinking, crate::model::ThinkingLevel::Off);
     }

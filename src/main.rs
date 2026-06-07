@@ -1285,12 +1285,20 @@ async fn run(
     // for Zed editor integration. Sessions are created on-demand via the protocol
     // so we skip the normal session/model selection pipeline.
     if cli.acp {
-        let available_models = model_registry.get_available();
+        let available_models = if has_cli_api_key_override(cli.api_key.as_deref()) {
+            model_registry.models().to_vec()
+        } else {
+            model_registry.get_available()
+        };
         let acp_options = pi::acp::AcpOptions {
             config: config.clone(),
             available_models,
             auth: auth.clone(),
             runtime_handle: runtime_handle.clone(),
+            cli_provider: cli.provider.clone(),
+            cli_model: cli.model.clone(),
+            cli_api_key: cli.api_key.clone(),
+            cli_thinking: cli.thinking.clone(),
         };
         return run_acp_mode(acp_options).await;
     }

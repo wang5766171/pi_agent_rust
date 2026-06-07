@@ -7986,6 +7986,30 @@ impl AgentSession {
         self.api_key_override = normalize_api_key_opt(api_key);
     }
 
+    pub fn refresh_provider_client_from_entry(
+        &mut self,
+        entry: &ModelEntry,
+        api_key: Option<String>,
+    ) -> Result<()> {
+        let provider = crate::providers::create_provider(
+            entry,
+            self.extensions.as_ref().map(ExtensionRegion::manager),
+        )
+        .map_err(|err| {
+            Error::validation(format!(
+                "Unable to refresh provider {}/{}: {err}",
+                entry.model.provider, entry.model.id
+            ))
+        })?;
+
+        self.agent.set_provider(provider);
+        let stream_options = self.agent.stream_options_mut();
+        stream_options.api_key = normalize_api_key_opt(api_key);
+        stream_options.headers.clone_from(&entry.headers);
+        self.refresh_extension_completion_host_state();
+        Ok(())
+    }
+
     pub fn refresh_extension_completion_host_state(&self) {
         let Ok(mut state) = self.extension_ai_completion.lock() else {
             tracing::error!("extension completion host state mutex poisoned; keeping stale state");
@@ -11434,6 +11458,35 @@ mod tests {
         assert!(
             agent_session.agent.stream_options().headers.is_empty(),
             "stream headers should be refreshed from selected model entry"
+        );
+    }
+
+    #[test]
+    fn refresh_provider_client_from_entry_rebuilds_current_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        let auth = AuthStorage::load(auth_path).expect("load auth");
+        let registry = ModelRegistry::load(&auth, None);
+        let entry = registry
+            .find("anthropic", "claude-sonnet-4-5")
+            .expect("anthropic model in registry");
+        let mut agent_session = build_switch_test_session(&auth);
+        let original_provider = agent_session.agent.provider();
+
+        agent_session
+            .refresh_provider_client_from_entry(&entry, Some("fresh-key".to_string()))
+            .expect("provider refresh should succeed");
+
+        let refreshed_provider = agent_session.agent.provider();
+        assert_eq!(refreshed_provider.name(), "anthropic");
+        assert_eq!(refreshed_provider.model_id(), "claude-sonnet-4-5");
+        assert!(
+            !Arc::ptr_eq(&original_provider, &refreshed_provider),
+            "refresh must rebuild the provider client even when provider/model did not change"
+        );
+        assert_eq!(
+            agent_session.agent.stream_options().api_key.as_deref(),
+            Some("fresh-key")
         );
     }
 
