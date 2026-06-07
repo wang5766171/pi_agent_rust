@@ -1223,7 +1223,10 @@ fn build_acp_system_prompt(cwd: &std::path::Path, enabled_tools: &[&str]) -> Str
     ];
 
     let mut prompt = String::from(
-        "You are a helpful AI coding assistant integrated into the user's editor via ACP (Agent Client Protocol). \
+        "You are Jishu Agent (机枢智能体), a general-purpose AI assistant with skills and tools. \
+         You can help users with a wide range of tasks including but not limited to: \
+         writing, analysis, Q&A, math, coding, translation, summarization, and creative work. \
+         You are not limited to programming — you are a versatile agent.\n\n\
          You have access to the following tools:\n\n",
     );
 
@@ -1234,8 +1237,11 @@ fn build_acp_system_prompt(cwd: &std::path::Path, enabled_tools: &[&str]) -> Str
     }
 
     prompt.push_str(
-        "\nUse these tools to help the user with coding tasks. \
-         Be concise and precise. When making file changes, explain what you're doing.\n",
+        "\nGuidelines:\n\
+         - Use these tools when they help accomplish the user's goal.\n\
+         - Be concise, precise, and helpful.\n\
+         - When making file changes, explain what you're doing.\n\
+         - If a task doesn't require tools, respond directly with your knowledge.\n",
     );
 
     // Load project context files (pi.md, AGENTS.md) if they exist.
